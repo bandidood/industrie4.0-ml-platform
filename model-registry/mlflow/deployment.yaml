@@ -1,0 +1,52 @@
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: model-registry
+  labels:
+    name: model-registry
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mlflow
+  namespace: model-registry
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: mlflow
+  template:
+    metadata:
+      labels:
+        app: mlflow
+    spec:
+      containers:
+      - name: mlflow
+        image: ghcr.io/mlflow/mlflow:latest
+        ports:
+        - containerPort: 5000
+        env:
+        - name: BACKEND_STORE_URI
+          value: "postgresql://mlflow:$(PG_PASSWORD)@postgres:5432/mlflow"
+        - name: DEFAULT_ARTIFACT_ROOT
+          value: "s3://mlflow-artifacts/"
+        resources:
+          requests:
+            cpu: "1"
+            memory: "2Gi"
+          limits:
+            cpu: "2"
+            memory: "4Gi"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mlflow
+  namespace: model-registry
+spec:
+  selector:
+    app: mlflow
+  ports:
+  - port: 5000
+    targetPort: 5000

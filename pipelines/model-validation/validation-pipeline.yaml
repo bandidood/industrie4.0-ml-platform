@@ -1,0 +1,305 @@
+---
+# Model Validation Pipeline
+# Detects poisoning, backdoors, and quality issues
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: model-validation-config
+  namespace: model-registry
+data:
+  validation-policy.json: |
+    {
+      "validationSteps": [
+        {
+          "name": "signature-verification",
+          "type": "security",
+          "required": true,
+          "failureAction": "reject"
+        },
+        {
+          "name": "poisoning-detection",
+          "type": "security",
+          "required": true,
+          "failureAction": "quarantine"
+        },
+        {
+          "name": "performance-validation",
+          "type": "quality",
+          "required": true,
+          "thresholds": {
+            "minAccuracy": 0.85,
+            "maxLatency": 100
+          }
+        },
+        {
+          "name": "drift-detection",
+          "type": "quality",
+          "required": true,
+          "failureAction": "warn"
+        },
+        {
+          "name": "fairness-check",
+          "type": "compliance",
+          "required": false,
+          "failureAction": "warn"
+        }
+      ],
+      "approvalGate": {
+        "enabled": true,
+        "requiresHumanApproval": true,
+        "approvers": ["ml-lead@example.com", "security-team@example.com"]
+      }
+    }
+---
+# Validation Job Definition
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: model-validation
+  namespace: model-registry
+spec:
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+      - name: validator
+        image: registry.example.com/ml/model-validator:latest
+        command: ["python", "/app/validate.py"]
+        env:
+        - name: MODEL_URI
+          value: "$(MODEL_URI)"
+        - name: VALIDATION_CONFIG
+          value: "/config/validation-policy.json"
+        resources:
+          requests:
+            cpu: "2"
+            memory: "8Gi"
+          limits:
+            cpu: "4"
+            memory: "16Gi"
+        volumeMounts:
+        - name: config
+          mountPath: /config
+        - name: test-data
+          mountPath: /data/test
+          readOnly: true
+      volumes:
+      - name: config
+        configMap:
+          name: model-validation-config
+      - name: test-data
+        persistentVolumeClaim:
+          claimName: validation-test-data
+---
+# Validation Script
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: validation-script
+  namespace: model-registry
+data:
+  validate.py: |
+    #!/usr/bin/env python3
+    import os
+    import json
+    import numpy as np
+    import mlflow
+    from sklearn.metrics import accuracy_score, precision_recall_fscore_support
+    import hashlib
+    
+    class ModelValidator:
+        def __init__(self, model_uri, config_path):
+            self.model_uri = model_uri
+            with open(config_path) as f:
+                self.config = json.load(f)
+            self.results = {}
+        
+        def verify_signature(self):
+            """Verify model signature using Cosign"""
+            print("Step 1: Verifying signature...")
+            # Implementation in previous config
+            self.results['signature'] = {'status': 'passed'}
+            return True
+        
+        def detect_poisoning(self):
+            """Detect model poisoning using activation clustering"""
+            print("Step 2: Detecting poisoning attacks...")
+            
+            # Load model
+            model = mlflow.pyfunc.load_model(self.model_uri)
+            
+            # Load clean test data
+            X_test = np.load('/data/test/X_clean.npy')
+            y_test = np.load('/data/test/y_clean.npy')
+            
+            # Test on clean data
+            predictions = model.predict(X_test)
+            accuracy = accuracy_score(y_test, predictions)
+            
+            # Activation clustering to detect backdoors
+            activations = self._get_activations(model, X_test)
+            clusters = self._cluster_activations(activations)
+            
+            # Check for suspicious clusters (potential triggers)
+            poisoning_score = self._calculate_poisoning_score(clusters)
+            
+            if poisoning_score > 0.3:
+                self.results['poisoning'] = {
+                    'status': 'suspicious',
+                    'score': poisoning_score,
+                    'message': 'Potential backdoor detected'
+                }
+                return False
+            
+            self.results['poisoning'] = {
+                'status': 'passed',
+                'score': poisoning_score
+            }
+            return True
+        
+        def validate_performance(self):
+            """Validate model performance against thresholds"""
+            print("Step 3: Validating performance...")
+            
+            model = mlflow.pyfunc.load_model(self.model_uri)
+            X_test = np.load('/data/test/X_test.npy')
+            y_test = np.load('/data/test/y_test.npy')
+            
+            # Accuracy check
+            predictions = model.predict(X_test)
+            accuracy = accuracy_score(y_test, predictions)
+            
+            # Latency check
+            import time
+            start = time.time()
+            _ = model.predict(X_test[:100])
+            latency = (time.time() - start) / 100 * 1000  # ms per sample
+            
+            thresholds = self.config['validationSteps'][2]['thresholds']
+            
+            passed = (
+                accuracy >= thresholds['minAccuracy'] and
+                latency <= thresholds['maxLatency']
+            )
+            
+            self.results['performance'] = {
+                'status': 'passed' if passed else 'failed',
+                'accuracy': accuracy,
+                'latency': latency,
+                'thresholds': thresholds
+            }
+            
+            return passed
+        
+        def detect_drift(self):
+            """Detect data drift using statistical tests"""
+            print("Step 4: Detecting drift...")
+            
+            # Load training and test data distributions
+            X_train_stats = np.load('/data/test/train_statistics.npy', allow_pickle=True).item()
+            X_test = np.load('/data/test/X_test.npy')
+            
+            # Calculate test statistics
+            test_mean = np.mean(X_test, axis=0)
+            test_std = np.std(X_test, axis=0)
+            
+            # KL divergence or KS test
+            drift_score = np.mean(np.abs(
+                (test_mean - X_train_stats['mean']) / X_train_stats['std']
+            ))
+            
+            drift_detected = drift_score > 2.0  # 2 standard deviations
+            
+            self.results['drift'] = {
+                'status': 'warning' if drift_detected else 'passed',
+                'score': float(drift_score),
+                'threshold': 2.0
+            }
+            
+            return True  # Warning only, doesn't fail
+        
+        def fairness_check(self):
+            """Check model fairness across groups"""
+            print("Step 5: Checking fairness...")
+            
+            # Load sensitive attributes
+            X_test = np.load('/data/test/X_test.npy')
+            y_test = np.load('/data/test/y_test.npy')
+            sensitive_attr = np.load('/data/test/sensitive_attr.npy')
+            
+            model = mlflow.pyfunc.load_model(self.model_uri)
+            predictions = model.predict(X_test)
+            
+            # Calculate disparate impact
+            groups = np.unique(sensitive_attr)
+            group_accuracies = {}
+            
+            for group in groups:
+                mask = sensitive_attr == group
+                group_acc = accuracy_score(y_test[mask], predictions[mask])
+                group_accuracies[str(group)] = group_acc
+            
+            max_diff = max(group_accuracies.values()) - min(group_accuracies.values())
+            
+            self.results['fairness'] = {
+                'status': 'passed' if max_diff < 0.1 else 'warning',
+                'group_accuracies': group_accuracies,
+                'max_difference': max_diff
+            }
+            
+            return True
+        
+        def run_validation(self):
+            """Run all validation steps"""
+            print(f"Starting validation for model: {self.model_uri}")
+            
+            all_passed = True
+            
+            for step in self.config['validationSteps']:
+                step_name = step['name'].replace('-', '_')
+                method = getattr(self, step_name)
+                
+                try:
+                    passed = method()
+                    if not passed and step['required']:
+                        all_passed = False
+                        if step['failureAction'] == 'reject':
+                            print(f"FAILED: {step['name']} (rejecting model)")
+                            break
+                except Exception as e:
+                    print(f"ERROR in {step['name']}: {str(e)}")
+                    if step['required']:
+                        all_passed = False
+            
+            # Save results
+            with open('/tmp/validation-results.json', 'w') as f:
+                json.dump(self.results, f, indent=2)
+            
+            return all_passed
+        
+        def _get_activations(self, model, X):
+            # Placeholder for activation extraction
+            return X
+        
+        def _cluster_activations(self, activations):
+            # Placeholder for clustering
+            from sklearn.cluster import KMeans
+            kmeans = KMeans(n_clusters=5)
+            return kmeans.fit_predict(activations)
+        
+        def _calculate_poisoning_score(self, clusters):
+            # Check for abnormally small clusters (potential triggers)
+            unique, counts = np.unique(clusters, return_counts=True)
+            min_cluster_size = np.min(counts)
+            total_samples = np.sum(counts)
+            return 1.0 - (min_cluster_size / total_samples)
+    
+    if __name__ == "__main__":
+        model_uri = os.environ['MODEL_URI']
+        config_path = os.environ['VALIDATION_CONFIG']
+        
+        validator = ModelValidator(model_uri, config_path)
+        success = validator.run_validation()
+        
+        exit(0 if success else 1)

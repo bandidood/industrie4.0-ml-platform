@@ -1,0 +1,96 @@
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: opcua-gateway-config
+  namespace: edge-ingestion
+data:
+  gateway-config.json: |
+    {
+      "server": {
+        "port": 4840,
+        "endpoint": "opc.tcp://0.0.0.0:4840",
+        "securityMode": "SignAndEncrypt",
+        "securityPolicy": "Basic256Sha256",
+        "certificatePath": "/certs/server-cert.pem",
+        "privateKeyPath": "/certs/server-key.pem"
+      },
+      "connections": {
+        "maxConnections": 1000,
+        "connectionTimeout": 30000,
+        "requestTimeout": 10000
+      },
+      "rateLimiting": {
+        "enabled": true,
+        "maxRequestsPerSecond": 1000,
+        "maxSubscriptionsPerClient": 100
+      },
+      "dataCollection": {
+        "samplingInterval": 1000,
+        "publishingInterval": 5000,
+        "queueSize": 100
+      },
+      "forwarding": {
+        "kafkaBrokers": ["kafka-0.kafka-headless.data-pipeline:9092"],
+        "topic": "iot.opcua.raw",
+        "compressionType": "snappy",
+        "batchSize": 100
+      },
+      "logging": {
+        "level": "info",
+        "output": "/logs/opcua-gateway.log"
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: opcua-gateway
+  namespace: edge-ingestion
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: opcua-gateway
+  template:
+    metadata:
+      labels:
+        app: opcua-gateway
+        tier: edge
+    spec:
+      nodeSelector:
+        node-type: edge
+      containers:
+      - name: opcua-server
+        image: opcfoundation/ua-netstandard:latest
+        ports:
+        - containerPort: 4840
+          name: opcua
+        env:
+        - name: GATEWAY_CONFIG
+          value: /config/gateway-config.json
+        resources:
+          requests:
+            cpu: "1"
+            memory: "1Gi"
+          limits:
+            cpu: "2"
+            memory: "4Gi"
+        volumeMounts:
+        - name: config
+          mountPath: /config
+        - name: certs
+          mountPath: /certs
+          readOnly: true
+        livenessProbe:
+          tcpSocket:
+            port: 4840
+          initialDelaySeconds: 30
+          periodSeconds: 10
+      volumes:
+      - name: config
+        configMap:
+          name: opcua-gateway-config
+      - name: certs
+        secret:
+          secretName: opcua-tls-certs

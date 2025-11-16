@@ -1,0 +1,126 @@
+---
+# Network Policy for Edge Ingestion - Default Deny
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: edge-default-deny
+  namespace: edge-ingestion
+spec:
+  podSelector: {}
+  policyTypes:
+  - Ingress
+  - Egress
+---
+# Allow MQTT Gateway Ingress from IoT devices
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-mqtt-ingress
+  namespace: edge-ingestion
+spec:
+  podSelector:
+    matchLabels:
+      app: mqtt-gateway
+  policyTypes:
+  - Ingress
+  ingress:
+  - from:
+    - ipBlock:
+        cidr: 10.0.0.0/8  # Internal IoT network
+        except:
+        - 10.0.0.0/24     # Exclude management network
+    ports:
+    - protocol: TCP
+      port: 8883
+---
+# Allow OPC-UA Gateway Ingress
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-opcua-ingress
+  namespace: edge-ingestion
+spec:
+  podSelector:
+    matchLabels:
+      app: opcua-gateway
+  policyTypes:
+  - Ingress
+  ingress:
+  - from:
+    - ipBlock:
+        cidr: 192.168.0.0/16  # Industrial network
+    ports:
+    - protocol: TCP
+      port: 4840
+---
+# Allow Egress to Kafka (Data Pipeline)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-kafka-egress
+  namespace: edge-ingestion
+spec:
+  podSelector:
+    matchLabels:
+      tier: edge
+  policyTypes:
+  - Egress
+  egress:
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          name: data-pipeline
+      podSelector:
+        matchLabels:
+          app: kafka
+    ports:
+    - protocol: TCP
+      port: 9092
+  - to:  # DNS resolution
+    - namespaceSelector:
+        matchLabels:
+          name: kube-system
+      podSelector:
+        matchLabels:
+          k8s-app: kube-dns
+    ports:
+    - protocol: UDP
+      port: 53
+---
+# Rate Limiting via Nginx Ingress Annotations
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: edge-gateway-ingress
+  namespace: edge-ingestion
+  annotations:
+    nginx.ingress.kubernetes.io/limit-rps: "100"
+    nginx.ingress.kubernetes.io/limit-connections: "50"
+    nginx.ingress.kubernetes.io/limit-burst-multiplier: "5"
+    nginx.ingress.kubernetes.io/rate-limit: "100"
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/backend-protocol: "HTTPS"
+spec:
+  ingressClassName: nginx
+  tls:
+  - hosts:
+    - edge-gateway.example.com
+    secretName: edge-tls-cert
+  rules:
+  - host: edge-gateway.example.com
+    http:
+      paths:
+      - path: /mqtt
+        pathType: Prefix
+        backend:
+          service:
+            name: mqtt-gateway
+            port:
+              number: 8883
+      - path: /opcua
+        pathType: Prefix
+        backend:
+          service:
+            name: opcua-gateway
+            port:
+              number: 4840

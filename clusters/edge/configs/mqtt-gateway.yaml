@@ -1,0 +1,102 @@
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mqtt-gateway-config
+  namespace: edge-ingestion
+data:
+  mosquitto.conf: |
+    # MQTT Broker Configuration for IoT Device Ingestion
+    
+    # Network
+    listener 8883
+    protocol mqtt
+    
+    # TLS/SSL Configuration
+    cafile /certs/ca.crt
+    certfile /certs/server.crt
+    keyfile /certs/server.key
+    require_certificate true
+    use_identity_as_username true
+    
+    # Security
+    allow_anonymous false
+    password_file /config/passwd
+    acl_file /config/acl
+    
+    # Connection limits (DDoS protection)
+    max_connections 10000
+    max_inflight_messages 100
+    max_queued_messages 1000
+    
+    # Rate limiting
+    max_publish_rate 100
+    
+    # Persistence
+    persistence true
+    persistence_location /data/
+    autosave_interval 300
+    
+    # Logging
+    log_dest file /logs/mosquitto.log
+    log_type all
+    log_timestamp true
+    connection_messages true
+    
+    # Message size limits
+    message_size_limit 1048576
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mqtt-gateway
+  namespace: edge-ingestion
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: mqtt-gateway
+  template:
+    metadata:
+      labels:
+        app: mqtt-gateway
+        tier: edge
+    spec:
+      nodeSelector:
+        node-type: edge
+      containers:
+      - name: mosquitto
+        image: eclipse-mosquitto:2.0
+        ports:
+        - containerPort: 8883
+          name: mqtt-tls
+        resources:
+          requests:
+            cpu: "500m"
+            memory: "512Mi"
+          limits:
+            cpu: "2"
+            memory: "2Gi"
+        volumeMounts:
+        - name: config
+          mountPath: /mosquitto/config
+        - name: certs
+          mountPath: /certs
+          readOnly: true
+        - name: data
+          mountPath: /data
+        livenessProbe:
+          tcpSocket:
+            port: 8883
+          initialDelaySeconds: 30
+          periodSeconds: 10
+      volumes:
+      - name: config
+        configMap:
+          name: mqtt-gateway-config
+      - name: certs
+        secret:
+          secretName: mqtt-tls-certs
+      - name: data
+        persistentVolumeClaim:
+          claimName: mqtt-data

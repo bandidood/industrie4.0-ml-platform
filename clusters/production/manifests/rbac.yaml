@@ -1,0 +1,69 @@
+---
+# Production Inference RBAC - Minimal Permissions
+
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ml-inference-sa
+  namespace: ml-inference
+---
+# Role for Inference Pods (read-only)
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ml-inference-role
+  namespace: ml-inference
+rules:
+- apiGroups: [""]
+  resources: ["configmaps"]
+  verbs: ["get", "list"]
+- apiGroups: [""]
+  resources: ["secrets"]
+  verbs: ["get"]
+  resourceNames: ["model-credentials"]
+---
+# RoleBinding for Inference ServiceAccount
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ml-inference-rolebinding
+  namespace: ml-inference
+subjects:
+- kind: ServiceAccount
+  name: ml-inference-sa
+  namespace: ml-inference
+roleRef:
+  kind: Role
+  name: ml-inference-role
+  apiGroup: rbac.authorization.k8s.io
+---
+# ClusterRole for Production Operators
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: production-operator-role
+rules:
+- apiGroups: ["apps"]
+  resources: ["deployments", "replicasets"]
+  verbs: ["get", "list", "watch", "update", "patch"]
+- apiGroups: [""]
+  resources: ["pods", "pods/log"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["autoscaling"]
+  resources: ["horizontalpodautoscalers"]
+  verbs: ["get", "list", "watch", "update"]
+---
+# RoleBinding for Production Operators
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: production-operator-rolebinding
+  namespace: ml-inference
+subjects:
+- kind: Group
+  name: production-operators
+  apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: ClusterRole
+  name: production-operator-role
+  apiGroup: rbac.authorization.k8s.io

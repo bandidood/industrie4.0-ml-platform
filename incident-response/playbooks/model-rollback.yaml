@@ -1,0 +1,147 @@
+---
+# Model Rollback Playbook
+# Automated response to model failures
+
+name: "Model Rollback Playbook"
+version: "1.0"
+
+triggers:
+  - type: "performance_degradation"
+    threshold: "accuracy < 0.70"
+  - type: "drift_detected"
+    threshold: "drift_score > 0.20"
+  - type: "error_rate_spike"
+    threshold: "error_rate > 0.10"
+
+actions:
+  - name: "Alert Oncall"
+    type: "notification"
+    config:
+      channels: ["pagerduty", "slack"]
+      severity: "critical"
+      message: "Model performance degraded - initiating rollback"
+  
+  - name: "Rollback to Previous Version"
+    type: "kubernetes"
+    config:
+      command: |
+        kubectl set image deployment/ml-inference \
+          inference=registry.example.com/ml/inference:previous-stable \
+          -n ml-inference
+      wait_for_rollout: true
+      timeout: 300
+  
+  - name: "Quarantine Current Model"
+    type: "mlflow"
+    config:
+      command: |
+        mlflow models update-model-version \
+          --name "predictive-maintenance" \
+          --version "${CURRENT_VERSION}" \
+          --stage "Archived" \
+          --description "Quarantined due to performance issues"
+  
+  - name: "Run Validation on Rollback"
+    type: "kubernetes_job"
+    config:
+      job_template: "model-validation"
+      namespace: "model-registry"
+      env:
+        MODEL_URI: "models:/predictive-maintenance/Production"
+  
+  - name: "Update Monitoring Dashboard"
+    type: "grafana"
+    config:
+      annotation: "Model rollback initiated due to ${TRIGGER_TYPE}"
+      tags: ["rollback", "incident"]
+  
+  - name: "Create Incident Report"
+    type: "documentation"
+    config:
+      template: "incident-report.md"
+      data:
+        timestamp: "${TIMESTAMP}"
+        trigger: "${TRIGGER_TYPE}"
+        previous_version: "${PREVIOUS_VERSION}"
+        current_version: "${CURRENT_VERSION}"
+---
+# Automated Rollback Script
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rollback-script
+  namespace: ml-inference
+data:
+  rollback.sh: |
+    #!/bin/bash
+    set -e
+    
+    NAMESPACE="ml-inference"
+    DEPLOYMENT="ml-inference"
+    
+    echo "Starting model rollback..."
+    
+    # Get current version
+    CURRENT_IMAGE=$(kubectl get deployment $DEPLOYMENT -n $NAMESPACE -o jsonpath='{.spec.template.spec.containers[0].image}')
+    echo "Current image: $CURRENT_IMAGE"
+    
+    # Rollback deployment
+    kubectl rollout undo deployment/$DEPLOYMENT -n $NAMESPACE
+    
+    # Wait for rollout
+    kubectl rollout status deployment/$DEPLOYMENT -n $NAMESPACE --timeout=5m
+    
+    # Verify health
+    sleep 30
+    READY_PODS=$(kubectl get deployment $DEPLOYMENT -n $NAMESPACE -o jsonpath='{.status.readyReplicas}')
+    
+    if [ "$READY_PODS" -ge 3 ]; then
+        echo "Rollback successful! $READY_PODS pods ready"
+        exit 0
+    else
+        echo "Rollback failed! Only $READY_PODS pods ready"
+        exit 1
+    fi
+---
+# Quarantine Procedure
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: quarantine-procedure
+  namespace: model-registry
+data:
+  quarantine.py: |
+    #!/usr/bin/env python3
+    import mlflow
+    import sys
+    
+    def quarantine_model(model_name, version, reason):
+        client = mlflow.tracking.MlflowClient()
+        
+        # Archive the model version
+        client.transition_model_version_stage(
+            name=model_name,
+            version=version,
+            stage="Archived",
+            archive_existing_versions=False
+        )
+        
+        # Add description with quarantine reason
+        client.update_model_version(
+            name=model_name,
+            version=version,
+            description=f"QUARANTINED: {reason}"
+        )
+        
+        # Set tag for automated filtering
+        client.set_model_version_tag(
+            name=model_name,
+            version=version,
+            key="quarantine",
+            value="true"
+        )
+        
+        print(f"Model {model_name} version {version} quarantined")
+    
+    if __name__ == "__main__":
+        quarantine_model(sys.argv[1], sys.argv[2], sys.argv[3])

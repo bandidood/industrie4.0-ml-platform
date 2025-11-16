@@ -1,0 +1,252 @@
+---
+# Model Signing Pipeline using Cosign/Sigstore
+# Ensures model provenance and integrity
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: model-signing-config
+  namespace: model-registry
+data:
+  signing-policy.json: |
+    {
+      "version": "1.0",
+      "signingPolicy": {
+        "algorithm": "ECDSA-P256",
+        "hashAlgorithm": "SHA256",
+        "keyManagement": "vault",
+        "keyPath": "/keys/model-signing-key",
+        "requireSignature": true,
+        "allowedSigners": [
+          "ml-engineer@example.com",
+          "ci-cd@example.com"
+        ]
+      },
+      "verificationPolicy": {
+        "enforceVerification": true,
+        "allowUnsigned": false,
+        "trustedKeys": "/keys/trusted-public-keys/",
+        "failOnInvalidSignature": true
+      },
+      "auditLogging": {
+        "enabled": true,
+        "logAllOperations": true,
+        "destination": "audit-logs.model-registry"
+      }
+    }
+---
+# GitHub Actions Workflow for Model Signing
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: model-signing-workflow
+  namespace: model-registry
+data:
+  sign-model.yaml: |
+    name: Sign and Publish Model
+    
+    on:
+      push:
+        paths:
+          - 'models/**'
+        branches:
+          - main
+    
+    jobs:
+      sign-model:
+        runs-on: ubuntu-latest
+        permissions:
+          id-token: write
+          contents: read
+        
+        steps:
+        - name: Checkout code
+          uses: actions/checkout@v4
+        
+        - name: Install Cosign
+          uses: sigstore/cosign-installer@v3
+        
+        - name: Set up Python
+          uses: actions/setup-python@v5
+          with:
+            python-version: '3.11'
+        
+        - name: Install MLflow
+          run: pip install mlflow boto3
+        
+        - name: Calculate Model Hash
+          id: model-hash
+          run: |
+            MODEL_HASH=$(sha256sum models/*.pkl | awk '{print $1}')
+            echo "hash=$MODEL_HASH" >> $GITHUB_OUTPUT
+        
+        - name: Sign Model with Cosign
+          env:
+            COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+          run: |
+            cosign sign-blob \
+              --key cosign.key \
+              --output-signature model.sig \
+              --output-certificate model.crt \
+              models/model.pkl
+        
+        - name: Generate Provenance
+          run: |
+            cat > provenance.json <<EOF
+            {
+              "model": {
+                "name": "${{ github.event.repository.name }}",
+                "version": "${{ github.sha }}",
+                "hash": "${{ steps.model-hash.outputs.hash }}",
+                "algorithm": "SHA256"
+              },
+              "build": {
+                "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+                "builder": "GitHub Actions",
+                "commit": "${{ github.sha }}",
+                "branch": "${{ github.ref_name }}",
+                "author": "${{ github.actor }}"
+              },
+              "signature": {
+                "signatureFile": "model.sig",
+                "certificateFile": "model.crt",
+                "publicKey": "cosign.pub"
+              }
+            }
+            EOF
+        
+        - name: Upload to MLflow Registry
+          env:
+            MLFLOW_TRACKING_URI: ${{ secrets.MLFLOW_URI }}
+          run: |
+            python scripts/upload_signed_model.py \
+              --model-path models/model.pkl \
+              --signature-path model.sig \
+              --provenance-path provenance.json
+        
+        - name: Verify Signature
+          run: |
+            cosign verify-blob \
+              --key cosign.pub \
+              --signature model.sig \
+              models/model.pkl
+---
+# Python Script for Model Upload with Signature
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: model-upload-script
+  namespace: model-registry
+data:
+  upload_signed_model.py: |
+    #!/usr/bin/env python3
+    import argparse
+    import json
+    import mlflow
+    import hashlib
+    from pathlib import Path
+    
+    def calculate_hash(file_path):
+        sha256_hash = hashlib.sha256()
+        with open(file_path, "rb") as f:
+            for byte_block in iter(lambda: f.read(4096), b""):
+                sha256_hash.update(byte_block)
+        return sha256_hash.hexdigest()
+    
+    def upload_model(model_path, signature_path, provenance_path):
+        # Load provenance
+        with open(provenance_path) as f:
+            provenance = json.load(f)
+        
+        # Verify hash
+        calculated_hash = calculate_hash(model_path)
+        if calculated_hash != provenance['model']['hash']:
+            raise ValueError("Model hash mismatch!")
+        
+        # Read signature
+        with open(signature_path, 'rb') as f:
+            signature = f.read()
+        
+        # Log model to MLflow
+        with mlflow.start_run():
+            mlflow.log_artifact(model_path, "model")
+            mlflow.log_artifact(signature_path, "signature")
+            mlflow.log_artifact(provenance_path, "provenance")
+            
+            # Log metadata
+            mlflow.set_tags({
+                "model.signed": "true",
+                "model.hash": calculated_hash,
+                "build.commit": provenance['build']['commit'],
+                "build.timestamp": provenance['build']['timestamp']
+            })
+            
+            # Register model
+            model_uri = f"runs:/{mlflow.active_run().info.run_id}/model"
+            mlflow.register_model(model_uri, "predictive-maintenance")
+        
+        print(f"Model uploaded successfully with signature")
+    
+    if __name__ == "__main__":
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--model-path", required=True)
+        parser.add_argument("--signature-path", required=True)
+        parser.add_argument("--provenance-path", required=True)
+        args = parser.parse_args()
+        
+        upload_model(args.model_path, args.signature_path, args.provenance_path)
+---
+# Admission Controller for Model Verification
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: model-verification-webhook
+  namespace: model-registry
+data:
+  verify.py: |
+    #!/usr/bin/env python3
+    from flask import Flask, request, jsonify
+    import subprocess
+    import json
+    import mlflow
+    
+    app = Flask(__name__)
+    
+    @app.route('/verify', methods=['POST'])
+    def verify_model():
+        data = request.json
+        model_uri = data.get('model_uri')
+        
+        # Download model artifacts from MLflow
+        client = mlflow.tracking.MlflowClient()
+        run_id = model_uri.split('/')[-2]
+        
+        # Download signature and model
+        artifacts_dir = client.download_artifacts(run_id, "")
+        
+        model_path = f"{artifacts_dir}/model/model.pkl"
+        signature_path = f"{artifacts_dir}/signature/model.sig"
+        
+        # Verify signature using Cosign
+        try:
+            result = subprocess.run([
+                'cosign', 'verify-blob',
+                '--key', '/keys/cosign.pub',
+                '--signature', signature_path,
+                model_path
+            ], capture_output=True, text=True, check=True)
+            
+            return jsonify({
+                "allowed": True,
+                "status": "verified",
+                "message": "Model signature is valid"
+            })
+        except subprocess.CalledProcessError as e:
+            return jsonify({
+                "allowed": False,
+                "status": "failed",
+                "message": f"Signature verification failed: {e.stderr}"
+            }), 403
+    
+    if __name__ == '__main__':
+        app.run(host='0.0.0.0', port=8443, ssl_context='adhoc')

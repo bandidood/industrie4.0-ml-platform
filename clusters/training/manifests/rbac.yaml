@@ -1,0 +1,123 @@
+---
+# Training Cluster RBAC - Strict Isolation
+# Only authorized ML engineers can access training resources
+
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ml-training
+  labels:
+    zone: training
+    isolation: strict
+    pod-security.kubernetes.io/enforce: restricted
+---
+# ServiceAccount for ML Training Jobs
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ml-training-sa
+  namespace: ml-training
+---
+# Role for Training Jobs (limited permissions)
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ml-training-role
+  namespace: ml-training
+rules:
+- apiGroups: [""]
+  resources: ["pods", "pods/log"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: [""]
+  resources: ["configmaps", "secrets"]
+  verbs: ["get", "list"]
+- apiGroups: ["batch"]
+  resources: ["jobs"]
+  verbs: ["get", "list", "watch", "create"]
+---
+# RoleBinding for Training ServiceAccount
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ml-training-rolebinding
+  namespace: ml-training
+subjects:
+- kind: ServiceAccount
+  name: ml-training-sa
+  namespace: ml-training
+roleRef:
+  kind: Role
+  name: ml-training-role
+  apiGroup: rbac.authorization.k8s.io
+---
+# ClusterRole for ML Engineers (human users)
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: ml-engineer-role
+rules:
+- apiGroups: [""]
+  resources: ["pods", "pods/log", "pods/exec"]
+  verbs: ["get", "list", "watch", "create", "delete"]
+- apiGroups: ["batch"]
+  resources: ["jobs"]
+  verbs: ["*"]
+- apiGroups: [""]
+  resources: ["persistentvolumeclaims"]
+  verbs: ["get", "list", "create"]
+- apiGroups: [""]
+  resources: ["configmaps"]
+  verbs: ["get", "list", "create", "update"]
+---
+# RoleBinding for ML Engineers (namespace-scoped)
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ml-engineer-rolebinding
+  namespace: ml-training
+subjects:
+- kind: Group
+  name: ml-engineers
+  apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: ClusterRole
+  name: ml-engineer-role
+  apiGroup: rbac.authorization.k8s.io
+---
+# Deny access to production namespace from training
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: deny-production-access
+rules:
+- apiGroups: [""]
+  resources: ["namespaces"]
+  resourceNames: ["production", "ml-inference"]
+  verbs: ["get", "list"]
+  # No create, update, delete allowed
+---
+# PodSecurityPolicy for Training Pods
+apiVersion: policy/v1beta1
+kind: PodSecurityPolicy
+metadata:
+  name: ml-training-psp
+spec:
+  privileged: false
+  allowPrivilegeEscalation: false
+  requiredDropCapabilities:
+    - ALL
+  volumes:
+    - 'configMap'
+    - 'emptyDir'
+    - 'persistentVolumeClaim'
+    - 'secret'
+  hostNetwork: false
+  hostIPC: false
+  hostPID: false
+  runAsUser:
+    rule: 'MustRunAsNonRoot'
+  seLinux:
+    rule: 'RunAsAny'
+  fsGroup:
+    rule: 'RunAsAny'
+  readOnlyRootFilesystem: false

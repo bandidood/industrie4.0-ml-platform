@@ -1,0 +1,78 @@
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: data-pipeline
+  labels:
+    name: data-pipeline
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: kafka
+  namespace: data-pipeline
+spec:
+  serviceName: kafka-headless
+  replicas: 3
+  selector:
+    matchLabels:
+      app: kafka
+  template:
+    metadata:
+      labels:
+        app: kafka
+    spec:
+      containers:
+      - name: kafka
+        image: confluentinc/cp-kafka:7.5.0
+        ports:
+        - containerPort: 9092
+        env:
+        - name: KAFKA_BROKER_ID
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        - name: KAFKA_ZOOKEEPER_CONNECT
+          value: "zookeeper:2181"
+        - name: KAFKA_LISTENERS
+          value: "PLAINTEXT://:9092,SSL://:9093"
+        - name: KAFKA_SSL_KEYSTORE_LOCATION
+          value: "/certs/kafka.keystore.jks"
+        - name: KAFKA_SSL_TRUSTSTORE_LOCATION
+          value: "/certs/kafka.truststore.jks"
+        resources:
+          requests:
+            cpu: "2"
+            memory: "4Gi"
+          limits:
+            cpu: "4"
+            memory: "8Gi"
+        volumeMounts:
+        - name: data
+          mountPath: /var/lib/kafka/data
+        - name: certs
+          mountPath: /certs
+          readOnly: true
+  volumeClaimTemplates:
+  - metadata:
+      name: data
+    spec:
+      accessModes: ["ReadWriteOnce"]
+      resources:
+        requests:
+          storage: 500Gi
+---
+# Data Lake Encryption Configuration
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: datalake-encryption-config
+  namespace: data-pipeline
+data:
+  encryption.conf: |
+    encryption:
+      enabled: true
+      algorithm: AES-256-GCM
+      key_rotation_days: 90
+      kms_provider: aws-kms
+      kms_key_id: "arn:aws:kms:region:account:key/id"

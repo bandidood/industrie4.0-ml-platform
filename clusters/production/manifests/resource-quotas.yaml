@@ -1,0 +1,78 @@
+---
+# Production Namespace Resource Quota
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: prod-quota
+  namespace: ml-inference
+spec:
+  hard:
+    # Compute resources - generous for production
+    requests.cpu: "200"
+    requests.memory: 500Gi
+    requests.nvidia.com/gpu: "30"
+    limits.cpu: "400"
+    limits.memory: 1Ti
+    limits.nvidia.com/gpu: "30"
+    # Storage
+    persistentvolumeclaims: "20"
+    requests.storage: "20Ti"
+    # Object counts
+    pods: "100"
+    services: "20"
+    configmaps: "50"
+    secrets: "50"
+---
+# LimitRange for Production Pods
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: prod-limit-range
+  namespace: ml-inference
+spec:
+  limits:
+  - type: Pod
+    max:
+      cpu: "32"
+      memory: "128Gi"
+      nvidia.com/gpu: "4"
+    min:
+      cpu: "500m"
+      memory: "1Gi"
+  - type: Container
+    max:
+      cpu: "16"
+      memory: "64Gi"
+      nvidia.com/gpu: "2"
+    min:
+      cpu: "500m"
+      memory: "1Gi"
+    default:
+      cpu: "4"
+      memory: "8Gi"
+    defaultRequest:
+      cpu: "2"
+      memory: "4Gi"
+---
+# GPU Node Taints (applied to nodes via kubectl)
+# kubectl taint nodes gpu-node-1 nvidia.com/gpu=true:NoSchedule
+# kubectl taint nodes prod-node-1 production=true:NoSchedule
+---
+# Example Node Configuration
+apiVersion: v1
+kind: Node
+metadata:
+  name: gpu-prod-node-1
+  labels:
+    workload: ml-inference
+    gpu: "true"
+    zone: production
+    nvidia.com/gpu.product: "Tesla-T4"
+spec:
+  taints:
+  - key: nvidia.com/gpu
+    value: "true"
+    effect: NoSchedule
+  - key: production
+    value: "true"
+    effect: NoSchedule

@@ -1,0 +1,137 @@
+---
+# Resource Quota for Training Namespace
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: training-quota
+  namespace: ml-training
+spec:
+  hard:
+    # Compute resources
+    requests.cpu: "500"
+    requests.memory: 2Ti
+    requests.nvidia.com/gpu: "20"
+    limits.cpu: "1000"
+    limits.memory: 4Ti
+    limits.nvidia.com/gpu: "20"
+    # Storage
+    persistentvolumeclaims: "50"
+    requests.storage: "50Ti"
+    # Object counts
+    pods: "200"
+    services: "10"
+    configmaps: "100"
+    secrets: "100"
+---
+# LimitRange for Training Pods
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: training-limit-range
+  namespace: ml-training
+spec:
+  limits:
+  # Default limits for pods without explicit requests
+  - type: Pod
+    max:
+      cpu: "64"
+      memory: "512Gi"
+      nvidia.com/gpu: "8"
+    min:
+      cpu: "100m"
+      memory: "128Mi"
+  # Default limits for containers
+  - type: Container
+    max:
+      cpu: "32"
+      memory: "256Gi"
+      nvidia.com/gpu: "4"
+    min:
+      cpu: "100m"
+      memory: "128Mi"
+    default:
+      cpu: "2"
+      memory: "8Gi"
+    defaultRequest:
+      cpu: "1"
+      memory: "4Gi"
+  # PVC limits
+  - type: PersistentVolumeClaim
+    max:
+      storage: "10Ti"
+    min:
+      storage: "1Gi"
+---
+# Priority Class for Training Jobs
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: training-priority
+value: 500
+globalDefault: false
+description: "Priority for ML training workloads (lower than production)"
+---
+# Priority Class for Urgent Training (model retraining)
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: training-urgent-priority
+value: 750
+globalDefault: false
+description: "High priority for urgent model retraining"
+---
+# Example Training Job with Resource Limits
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: model-training-example
+  namespace: ml-training
+spec:
+  backoffLimit: 3
+  template:
+    metadata:
+      labels:
+        workload: training
+        model: predictive-maintenance
+    spec:
+      priorityClassName: training-priority
+      serviceAccountName: ml-training-sa
+      restartPolicy: OnFailure
+      containers:
+      - name: trainer
+        image: registry.example.com/ml/trainer:latest
+        command: ["python", "train.py"]
+        env:
+        - name: MLFLOW_TRACKING_URI
+          value: "http://mlflow.model-registry:5000"
+        - name: DATA_PATH
+          value: "s3://training-data/sensors/"
+        resources:
+          requests:
+            cpu: "8"
+            memory: "32Gi"
+            nvidia.com/gpu: "2"
+          limits:
+            cpu: "16"
+            memory: "64Gi"
+            nvidia.com/gpu: "2"
+        volumeMounts:
+        - name: training-data
+          mountPath: /data
+          readOnly: true
+        - name: model-output
+          mountPath: /models
+      nodeSelector:
+        workload: ml-training
+        gpu: "true"
+      tolerations:
+      - key: "nvidia.com/gpu"
+        operator: "Exists"
+        effect: "NoSchedule"
+      volumes:
+      - name: training-data
+        persistentVolumeClaim:
+          claimName: training-data-pvc
+      - name: model-output
+        persistentVolumeClaim:
+          claimName: model-output-pvc

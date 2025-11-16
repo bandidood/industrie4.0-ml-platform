@@ -1,0 +1,37 @@
+---
+# K3s Edge Cluster Configuration
+# Lightweight Kubernetes for IoT gateway ingestion
+
+write-kubeconfig-mode: "0644"
+tls-san:
+  - "edge-gateway.example.com"
+
+# Disable unnecessary components for edge
+disable:
+  - traefik
+  - servicelb
+  - metrics-server
+
+# Enable only essential components
+cluster-init: true
+token: "${K3S_TOKEN}"
+datastore-endpoint: "sqlite"
+
+# Node configuration
+node-name: "edge-gateway-${NODE_ID}"
+node-label:
+  - "node-type=edge"
+  - "workload=iot-ingestion"
+  - "zone=edge"
+
+# Resource limits for edge nodes
+kubelet-arg:
+  - "max-pods=50"
+  - "eviction-hard=memory.available<500Mi"
+  - "eviction-hard=nodefs.available<10%"
+  - "system-reserved=cpu=200m,memory=512Mi"
+
+# Network configuration
+flannel-backend: "wireguard-native"
+cluster-cidr: "10.42.0.0/16"
+service-cidr: "10.43.0.0/16"
