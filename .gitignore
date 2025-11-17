@@ -1,105 +1,72 @@
-# Warp AI files
-# Warp.md
-.claude/
-
-# Local development
-monitoring/prometheus.yml
-monitoring/grafana-datasources.yml
-edge-simulator/mosquitto.conf
-observability/otel-collector-config.yml
-
-# Docker volumes
-*.db
-*.log
-
 # Python
 __pycache__/
 *.py[cod]
 *$py.class
 *.so
 .Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Virtual environments
 venv/
 ENV/
 env/
 
-# Jupyter Notebook
-.ipynb_checkpoints
-
-# IDEs
+# IDE
 .vscode/
 .idea/
 *.swp
 *.swo
 *~
 
-# OS
-.DS_Store
-Thumbs.db
-
-# Kubernetes secrets
-*.key
-*.pem
-*.crt
-*.jks
-cosign.key
-cosign.pub
-
-# Environment files
-.env
-.env.local
-*.secret
-
-# Terraform
-.terraform/
-*.tfstate
-*.tfstate.backup
-.terraform.lock.hcl
-
-# Python
-__pycache__/
-*.py[cod]
-*$py.class
-*.so
-.Python
-venv/
-env/
-ENV/
+# Jupyter
+.ipynb_checkpoints
 
 # MLflow
 mlruns/
-mlartifacts/
+mlflow.db
+
+# Models
+*.pkl
+*.h5
+*.pt
+*.onnx
+models/
+
+# Keys and secrets
+*.key
+*.pem
+cosign.*
+!cosign.pub.example
+
+# Data
+data/
+*.csv
+*.parquet
 
 # Logs
 *.log
 logs/
 
-# OS files
+# Docker
+.dockerignore
+
+# Kubernetes
+kubeconfig
+
+# OS
 .DS_Store
 Thumbs.db
-*.swp
-*.swo
-
-# IDE
-.vscode/
-.idea/
-*.iml
-
-# Build artifacts
-dist/
-build/
-*.egg-info/
-
-# Test coverage
-.coverage
-htmlcov/
-
-# Temporary files
-tmp/
-temp/
-*.tmp
-
-
-#assistant
-warp.md
-.claude/
-claude.md

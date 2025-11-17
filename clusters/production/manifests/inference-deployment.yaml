@@ -1,220 +1,57 @@
 ---
-# Production ML Inference Deployment with GPU Support
-# High-priority real-time workload
-
 apiVersion: v1
 kind: Namespace
 metadata:
   name: ml-inference
   labels:
-    zone: production
-    workload: inference
-    pod-security.kubernetes.io/enforce: restricted
+    name: ml-inference
+    security-zone: production
 ---
-# Priority Class for Production Inference (HIGHEST)
-apiVersion: scheduling.k8s.io/v1
-kind: PriorityClass
-metadata:
-  name: production-inference-critical
-value: 10000
-globalDefault: false
-description: "Critical priority for production ML inference workloads"
----
-# ML Inference Deployment with GPU
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: ml-inference
   namespace: ml-inference
+  labels:
+    app: ml-inference
 spec:
   replicas: 5
   selector:
     matchLabels:
       app: ml-inference
-      tier: production
   template:
     metadata:
       labels:
         app: ml-inference
-        tier: production
-        model-version: "v1.2.3"
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
     spec:
-      priorityClassName: production-inference-critical
-      serviceAccountName: ml-inference-sa
-      # GPU node selector and tolerations
-      nodeSelector:
-        workload: ml-inference
-        gpu: "true"
-        zone: production
-      tolerations:
-      - key: "nvidia.com/gpu"
-        operator: "Exists"
-        effect: "NoSchedule"
-      - key: "production"
-        operator: "Equal"
-        value: "true"
-        effect: "NoSchedule"
-      # Anti-affinity for HA
-      affinity:
-        podAntiAffinity:
-          requiredDuringSchedulingIgnoredDuringExecution:
-          - labelSelector:
-              matchExpressions:
-              - key: app
-                operator: In
-                values:
-                - ml-inference
-            topologyKey: kubernetes.io/hostname
+      priorityClassName: production-critical
       containers:
-      - name: inference
-        image: registry.example.com/ml/inference:prod-signed
-        imagePullPolicy: Always
+      - name: inference-server
+        image: registry.example.com/industrie40/inference-server:v1.0.0
         ports:
         - containerPort: 8080
-          name: http
-          protocol: TCP
-        - containerPort: 9090
-          name: metrics
-          protocol: TCP
-        env:
-        - name: MODEL_PATH
-          value: "/models/predictive-maintenance/v1.2.3"
-        - name: MLFLOW_TRACKING_URI
-          value: "http://mlflow.model-registry:5000"
-        - name: ENABLE_METRICS
-          value: "true"
-        - name: LOG_LEVEL
-          value: "info"
         resources:
           requests:
-            cpu: "4"
-            memory: "8Gi"
-            nvidia.com/gpu: "1"
+            cpu: 2000m
+            memory: 4Gi
+            nvidia.com/gpu: 1
           limits:
-            cpu: "8"
-            memory: "16Gi"
-            nvidia.com/gpu: "1"
-        volumeMounts:
-        - name: model-storage
-          mountPath: /models
-          readOnly: true
-        - name: config
-          mountPath: /config
-          readOnly: true
-        livenessProbe:
-          httpGet:
-            path: /health
-            port: 8080
-          initialDelaySeconds: 30
-          periodSeconds: 10
-          timeoutSeconds: 5
-          failureThreshold: 3
-        readinessProbe:
-          httpGet:
-            path: /ready
-            port: 8080
-          initialDelaySeconds: 10
-          periodSeconds: 5
-          timeoutSeconds: 3
-          failureThreshold: 2
-        # Security context
-        securityContext:
-          runAsNonRoot: true
-          runAsUser: 1000
-          allowPrivilegeEscalation: false
-          readOnlyRootFilesystem: true
-          capabilities:
-            drop:
-            - ALL
-      volumes:
-      - name: model-storage
-        persistentVolumeClaim:
-          claimName: model-storage-pvc
-      - name: config
-        configMap:
-          name: inference-config
+            cpu: 4000m
+            memory: 8Gi
+            nvidia.com/gpu: 1
 ---
-# Horizontal Pod Autoscaler for Production Inference
-apiVersion: autoscaling/v2
-kind: HorizontalPodAutoscaler
-metadata:
-  name: ml-inference-hpa
-  namespace: ml-inference
-spec:
-  scaleTargetRef:
-    apiVersion: apps/v1
-    kind: Deployment
-    name: ml-inference
-  minReplicas: 5
-  maxReplicas: 20
-  metrics:
-  - type: Resource
-    resource:
-      name: cpu
-      target:
-        type: Utilization
-        averageUtilization: 70
-  - type: Resource
-    resource:
-      name: memory
-      target:
-        type: Utilization
-        averageUtilization: 80
-  - type: Pods
-    pods:
-      metric:
-        name: inference_requests_per_second
-      target:
-        type: AverageValue
-        averageValue: "1000"
-  behavior:
-    scaleDown:
-      stabilizationWindowSeconds: 300
-      policies:
-      - type: Percent
-        value: 50
-        periodSeconds: 60
-    scaleUp:
-      stabilizationWindowSeconds: 60
-      policies:
-      - type: Percent
-        value: 100
-        periodSeconds: 30
-      - type: Pods
-        value: 4
-        periodSeconds: 30
-      selectPolicy: Max
----
-# Service for ML Inference
 apiVersion: v1
 kind: Service
 metadata:
   name: ml-inference
   namespace: ml-inference
-  annotations:
-    service.beta.kubernetes.io/aws-load-balancer-type: "nlb"
 spec:
-  type: LoadBalancer
+  type: ClusterIP
+  ports:
+  - port: 8080
+    targetPort: 8080
   selector:
     app: ml-inference
-  ports:
-  - name: http
-    port: 80
-    targetPort: 8080
-    protocol: TCP
-  - name: metrics
-    port: 9090
-    targetPort: 9090
-    protocol: TCP
----
-# PodDisruptionBudget for High Availability
-apiVersion: policy/v1
-kind: PodDisruptionBudget
-metadata:
-  name: ml-inference-pdb
-  namespace: ml-inference
-spec:
-  minAvailable: 3
-  selector:
-    matchLabels:
-      app: ml-inference
