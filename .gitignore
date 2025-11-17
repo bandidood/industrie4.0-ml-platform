@@ -1,6 +1,40 @@
 # Warp AI files
-Warp.md
+# Warp.md
 .claude/
+
+# Local development
+monitoring/prometheus.yml
+monitoring/grafana-datasources.yml
+edge-simulator/mosquitto.conf
+observability/otel-collector-config.yml
+
+# Docker volumes
+*.db
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+ENV/
+env/
+
+# Jupyter Notebook
+.ipynb_checkpoints
+
+# IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
 
 # Kubernetes secrets
 *.key
@@ -63,3 +97,9 @@ htmlcov/
 tmp/
 temp/
 *.tmp
+
+
+#assistant
+warp.md
+.claude/
+claude.md

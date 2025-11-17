@@ -1,0 +1,589 @@
+---
+# Observabilité Corrélée - Stack Complet
+# SIEM + Distributed Tracing + Metrics + Alerting
+
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: observability
+  labels:
+    name: observability
+---
+# Elasticsearch pour SIEM centralisé
+apiVersion: elasticsearch.k8s.elastic.co/v1
+kind: Elasticsearch
+metadata:
+  name: security-siem
+  namespace: observability
+spec:
+  version: 8.11.0
+  nodeSets:
+  - name: default
+    count: 3
+    config:
+      node.store.allow_mmap: false
+      xpack.security.enabled: true
+      xpack.security.audit.enabled: true
+      xpack.monitoring.collection.enabled: true
+    volumeClaimTemplates:
+    - metadata:
+        name: elasticsearch-data
+      spec:
+        accessModes:
+        - ReadWriteOnce
+        resources:
+          requests:
+            storage: 100Gi
+        storageClassName: fast-ssd
+    podTemplate:
+      spec:
+        containers:
+        - name: elasticsearch
+          resources:
+            requests:
+              memory: 4Gi
+              cpu: 2
+            limits:
+              memory: 8Gi
+              cpu: 4
+---
+# Kibana for SIEM UI
+apiVersion: kibana.k8s.elastic.co/v1
+kind: Kibana
+metadata:
+  name: security-kibana
+  namespace: observability
+spec:
+  version: 8.11.0
+  count: 2
+  elasticsearchRef:
+    name: security-siem
+  http:
+    tls:
+      selfSignedCertificate:
+        disabled: false
+  config:
+    xpack.security.audit.enabled: true
+    server.publicBaseUrl: "https://kibana.example.com"
+---
+# Filebeat for Log Collection
+apiVersion: beat.k8s.elastic.co/v1beta1
+kind: Beat
+metadata:
+  name: filebeat
+  namespace: observability
+spec:
+  type: filebeat
+  version: 8.11.0
+  elasticsearchRef:
+    name: security-siem
+  config:
+    filebeat.inputs:
+    - type: container
+      paths:
+        - /var/log/containers/*.log
+      processors:
+      - add_kubernetes_metadata:
+          host: ${NODE_NAME}
+          matchers:
+          - logs_path:
+              logs_path: "/var/log/containers/"
+      - decode_json_fields:
+          fields: ["message"]
+          target: ""
+          overwrite_keys: true
+      - add_fields:
+          target: observability
+          fields:
+            correlation_id: ${kubernetes.pod.uid}
+            trace_id: ${kubernetes.annotations.trace_id}
+    
+    # Security audit logs
+    - type: log
+      enabled: true
+      paths:
+        - /var/log/audit/audit.log
+      fields:
+        log_type: security_audit
+      processors:
+      - add_cloud_metadata: {}
+    
+    # K8s API audit
+    - type: log
+      enabled: true
+      paths:
+        - /var/log/kubernetes/audit/*.log
+      fields:
+        log_type: k8s_audit
+    
+    processors:
+    - add_cloud_metadata: {}
+    - add_host_metadata: {}
+    - add_docker_metadata: {}
+    
+    output.elasticsearch:
+      hosts: ['${ELASTICSEARCH_HOST:elasticsearch}:${ELASTICSEARCH_PORT:9200}']
+      username: ${ELASTICSEARCH_USERNAME}
+      password: ${ELASTICSEARCH_PASSWORD}
+      index: "filebeat-%{[agent.version]}-%{+yyyy.MM.dd}"
+  
+  daemonSet:
+    podTemplate:
+      spec:
+        serviceAccountName: filebeat
+        terminationGracePeriodSeconds: 30
+        dnsPolicy: ClusterFirstWithHostNet
+        hostNetwork: true
+        containers:
+        - name: filebeat
+          securityContext:
+            runAsUser: 0
+            privileged: true
+          volumeMounts:
+          - name: varlogcontainers
+            mountPath: /var/log/containers
+            readOnly: true
+          - name: varlogpods
+            mountPath: /var/log/pods
+            readOnly: true
+          - name: varlibdockercontainers
+            mountPath: /var/lib/docker/containers
+            readOnly: true
+        volumes:
+        - name: varlogcontainers
+          hostPath:
+            path: /var/log/containers
+        - name: varlogpods
+          hostPath:
+            path: /var/log/pods
+        - name: varlibdockercontainers
+          hostPath:
+            path: /var/lib/docker/containers
+---
+# Jaeger for Distributed Tracing
+apiVersion: jaegertracing.io/v1
+kind: Jaeger
+metadata:
+  name: jaeger-tracing
+  namespace: observability
+spec:
+  strategy: production
+  storage:
+    type: elasticsearch
+    options:
+      es:
+        server-urls: https://security-siem-es-http:9200
+        index-prefix: jaeger
+        tls:
+          ca: /es-tls/ca.crt
+    secretName: jaeger-secret
+  collector:
+    maxReplicas: 10
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 1000m
+        memory: 512Mi
+  query:
+    replicas: 2
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
+  ingester:
+    maxReplicas: 5
+    resources:
+      requests:
+        cpu: 200m
+        memory: 256Mi
+      limits:
+        cpu: 1000m
+        memory: 1Gi
+---
+# OpenTelemetry Collector for Unified Collection
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: otel-collector-config
+  namespace: observability
+data:
+  otel-collector-config.yaml: |
+    receivers:
+      otlp:
+        protocols:
+          grpc:
+            endpoint: 0.0.0.0:4317
+          http:
+            endpoint: 0.0.0.0:4318
+      
+      prometheus:
+        config:
+          scrape_configs:
+            - job_name: 'kubernetes-pods'
+              kubernetes_sd_configs:
+                - role: pod
+              relabel_configs:
+                - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+                  action: keep
+                  regex: true
+      
+      jaeger:
+        protocols:
+          grpc:
+            endpoint: 0.0.0.0:14250
+          thrift_http:
+            endpoint: 0.0.0.0:14268
+    
+    processors:
+      batch:
+        timeout: 10s
+        send_batch_size: 1024
+      
+      attributes:
+        actions:
+          - key: correlation.id
+            action: upsert
+            from_context: trace_id
+          - key: environment
+            value: production
+            action: insert
+      
+      # Correlation enrichment
+      resource:
+        attributes:
+          - key: service.namespace
+            from_attribute: k8s.namespace.name
+            action: insert
+          - key: service.instance.id
+            from_attribute: k8s.pod.uid
+            action: insert
+      
+      # Security context enrichment
+      transform:
+        log_statements:
+          - context: log
+            statements:
+              - set(attributes["security.user"], resource.attributes["user.name"])
+              - set(attributes["security.action"], attributes["action"])
+              - set(attributes["correlation.trace_id"], trace_id.string)
+    
+    exporters:
+      # Export to Elasticsearch/SIEM
+      elasticsearch:
+        endpoints: ["https://security-siem-es-http:9200"]
+        index: "otel-logs-%{+yyyy.MM.dd}"
+        tls:
+          insecure_skip_verify: false
+      
+      # Export to Jaeger
+      jaeger:
+        endpoint: jaeger-tracing-collector:14250
+        tls:
+          insecure: false
+      
+      # Export to Prometheus
+      prometheusremotewrite:
+        endpoint: "http://prometheus:9090/api/v1/write"
+        headers:
+          X-Scope-OrgID: "tenant-1"
+      
+      # Export to PagerDuty for critical alerts
+      webhook:
+        endpoint: "https://events.pagerduty.com/v2/enqueue"
+        headers:
+          Authorization: "Token token=${PAGERDUTY_TOKEN}"
+          Content-Type: "application/json"
+    
+    service:
+      pipelines:
+        logs:
+          receivers: [otlp]
+          processors: [batch, attributes, resource, transform]
+          exporters: [elasticsearch]
+        
+        traces:
+          receivers: [otlp, jaeger]
+          processors: [batch, attributes, resource]
+          exporters: [jaeger, elasticsearch]
+        
+        metrics:
+          receivers: [otlp, prometheus]
+          processors: [batch, attributes]
+          exporters: [prometheusremotewrite]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: otel-collector
+  namespace: observability
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: otel-collector
+  template:
+    metadata:
+      labels:
+        app: otel-collector
+    spec:
+      containers:
+      - name: otel-collector
+        image: otel/opentelemetry-collector-contrib:0.91.0
+        args:
+          - "--config=/conf/otel-collector-config.yaml"
+        ports:
+        - containerPort: 4317  # OTLP gRPC
+        - containerPort: 4318  # OTLP HTTP
+        - containerPort: 14250 # Jaeger gRPC
+        - containerPort: 14268 # Jaeger HTTP
+        volumeMounts:
+        - name: config
+          mountPath: /conf
+        resources:
+          requests:
+            cpu: 500m
+            memory: 1Gi
+          limits:
+            cpu: 2000m
+            memory: 4Gi
+      volumes:
+      - name: config
+        configMap:
+          name: otel-collector-config
+---
+# Grafana for Unified Visualization
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-datasources
+  namespace: observability
+data:
+  datasources.yaml: |
+    apiVersion: 1
+    datasources:
+      # Prometheus for metrics
+      - name: Prometheus
+        type: prometheus
+        access: proxy
+        url: http://prometheus:9090
+        isDefault: true
+        jsonData:
+          timeInterval: "30s"
+      
+      # Jaeger for traces
+      - name: Jaeger
+        type: jaeger
+        access: proxy
+        url: http://jaeger-tracing-query:16686
+        jsonData:
+          tracesToLogs:
+            datasourceUid: 'loki'
+            tags: ['job', 'instance', 'pod', 'namespace']
+            mappedTags: [{ key: 'service.name', value: 'service' }]
+            mapTagNamesEnabled: true
+            spanStartTimeShift: '-1h'
+            spanEndTimeShift: '1h'
+            filterByTraceID: true
+            filterBySpanID: false
+      
+      # Elasticsearch for logs
+      - name: Elasticsearch
+        type: elasticsearch
+        access: proxy
+        url: https://security-siem-es-http:9200
+        database: "filebeat-*"
+        jsonData:
+          timeField: "@timestamp"
+          esVersion: "8.11.0"
+          logMessageField: "message"
+          logLevelField: "level"
+---
+# PagerDuty Integration
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pagerduty-config
+  namespace: observability
+data:
+  pagerduty-routes.yaml: |
+    routes:
+      # Critical ML model failures
+      - match:
+          severity: critical
+          component: ml-inference
+        receiver: pagerduty-ml-oncall
+        continue: true
+      
+      # Security incidents
+      - match:
+          severity: critical
+          alert_type: security
+        receiver: pagerduty-security-team
+        continue: true
+      
+      # OT/ICS incidents
+      - match:
+          severity: critical
+          zone: edge-ingestion
+        receiver: pagerduty-ot-team
+        continue: false
+      
+      # Model drift alerts
+      - match:
+          alert_name: ModelDrift
+          severity: warning
+        receiver: pagerduty-ml-team
+        continue: true
+    
+    receivers:
+      - name: pagerduty-ml-oncall
+        pagerduty_configs:
+          - service_key: ${PAGERDUTY_ML_KEY}
+            description: "{{ .CommonAnnotations.summary }}"
+            client: "Industry 4.0 ML Platform"
+            details:
+              firing: "{{ .Alerts.Firing | len }}"
+              resolved: "{{ .Alerts.Resolved | len }}"
+              model_version: "{{ .CommonLabels.model_version }}"
+              namespace: "{{ .CommonLabels.namespace }}"
+      
+      - name: pagerduty-security-team
+        pagerduty_configs:
+          - service_key: ${PAGERDUTY_SECURITY_KEY}
+            severity: critical
+            description: "SECURITY INCIDENT: {{ .CommonAnnotations.summary }}"
+            details:
+              incident_type: "{{ .CommonLabels.incident_type }}"
+              affected_systems: "{{ .CommonLabels.affected_systems }}"
+              correlation_id: "{{ .CommonLabels.correlation_id }}"
+      
+      - name: pagerduty-ot-team
+        pagerduty_configs:
+          - service_key: ${PAGERDUTY_OT_KEY}
+            description: "OT/ICS ALERT: {{ .CommonAnnotations.summary }}"
+            details:
+              edge_device: "{{ .CommonLabels.device_id }}"
+              location: "{{ .CommonLabels.location }}"
+---
+# Correlation Dashboard
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: correlation-dashboard
+  namespace: observability
+data:
+  correlation-dashboard.json: |
+    {
+      "dashboard": {
+        "title": "Observability Correlation Dashboard",
+        "tags": ["correlation", "security", "ml"],
+        "timezone": "browser",
+        "panels": [
+          {
+            "title": "Log-Trace-Metric Correlation",
+            "type": "table",
+            "targets": [
+              {
+                "datasource": "Elasticsearch",
+                "query": "correlation.trace_id:*",
+                "refId": "A"
+              }
+            ],
+            "transformations": [
+              {
+                "id": "organize",
+                "options": {
+                  "includeByName": {
+                    "correlation.trace_id": true,
+                    "service.name": true,
+                    "level": true,
+                    "message": true,
+                    "@timestamp": true
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "title": "Security Events Timeline",
+            "type": "graph",
+            "targets": [
+              {
+                "datasource": "Elasticsearch",
+                "query": "log_type:security_audit",
+                "refId": "A"
+              }
+            ]
+          },
+          {
+            "title": "Distributed Trace Flow",
+            "type": "nodeGraph",
+            "targets": [
+              {
+                "datasource": "Jaeger",
+                "query": "service.name=ml-inference",
+                "refId": "A"
+              }
+            ]
+          },
+          {
+            "title": "MTTD/MTTR Metrics",
+            "type": "stat",
+            "targets": [
+              {
+                "datasource": "Prometheus",
+                "expr": "avg(incident_detection_time_seconds)",
+                "refId": "MTTD"
+              },
+              {
+                "datasource": "Prometheus",
+                "expr": "avg(incident_resolution_time_seconds)",
+                "refId": "MTTR"
+              }
+            ]
+          }
+        ]
+      }
+    }
+---
+# Deployment Script
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: observability-deployment
+  namespace: observability
+data:
+  deploy-observability.sh: |
+    #!/bin/bash
+    set -e
+    
+    echo "Deploying Observability Stack..."
+    
+    # 1. Install Elastic Operator
+    kubectl create -f https://download.elastic.co/downloads/eck/2.10.0/crds.yaml
+    kubectl apply -f https://download.elastic.co/downloads/eck/2.10.0/operator.yaml
+    
+    # 2. Install Jaeger Operator
+    kubectl create namespace observability
+    kubectl apply -f https://github.com/jaegertracing/jaeger-operator/releases/download/v1.51.0/jaeger-operator.yaml -n observability
+    
+    # 3. Deploy stack
+    kubectl apply -f observability/correlation/observability-stack.yaml
+    
+    # 4. Wait for services
+    kubectl wait --for=condition=ready elasticsearch security-siem -n observability --timeout=600s
+    kubectl wait --for=condition=ready pod -l app=jaeger -n observability --timeout=300s
+    
+    # 5. Configure PagerDuty
+    kubectl create secret generic pagerduty-keys \
+      --from-literal=ML_KEY=${PAGERDUTY_ML_KEY} \
+      --from-literal=SECURITY_KEY=${PAGERDUTY_SECURITY_KEY} \
+      --from-literal=OT_KEY=${PAGERDUTY_OT_KEY} \
+      -n observability
+    
+    echo "✅ Observability stack deployed successfully"

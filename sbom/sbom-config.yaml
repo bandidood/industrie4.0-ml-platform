@@ -1,0 +1,354 @@
+---
+# SBOM (Software Bill of Materials) Configuration
+# Using CycloneDX format for supply chain security
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sbom-config
+  namespace: security
+data:
+  cyclonedx-config.json: |
+    {
+      "format": "CycloneDX",
+      "version": "1.5",
+      "spec": "https://cyclonedx.org/specification/overview/",
+      "config": {
+        "outputFormat": "json",
+        "includeComponents": true,
+        "includeDependencies": true,
+        "includeLicenses": true,
+        "includeVulnerabilities": true,
+        "componentTypes": [
+          "application",
+          "container",
+          "library",
+          "framework",
+          "operating-system"
+        ],
+        "scanners": {
+          "syft": {
+            "enabled": true,
+            "scope": "all-layers"
+          },
+          "trivy": {
+            "enabled": true,
+            "scanners": ["vuln", "secret", "config"]
+          }
+        }
+      }
+    }
+---
+# GitHub Actions Workflow for SBOM Generation
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sbom-workflow
+  namespace: security
+data:
+  generate-sbom.yaml: |
+    name: Generate SBOM and Sign
+    
+    on:
+      push:
+        branches: [main, develop]
+      pull_request:
+        branches: [main]
+      release:
+        types: [created]
+    
+    permissions:
+      contents: read
+      packages: write
+      id-token: write  # For cosign
+    
+    jobs:
+      generate-sbom:
+        runs-on: ubuntu-latest
+        steps:
+          - name: Checkout code
+            uses: actions/checkout@v4
+          
+          - name: Install Syft
+            uses: anchore/sbom-action/download-syft@v0.15.0
+          
+          - name: Install Trivy
+            run: |
+              wget -qO - https://aquasecurity.github.io/trivy-repo/deb/public.key | sudo apt-key add -
+              echo "deb https://aquasecurity.github.io/trivy-repo/deb $(lsb_release -sc) main" | sudo tee -a /etc/apt/sources.list.d/trivy.list
+              sudo apt-get update
+              sudo apt-get install trivy
+          
+          - name: Generate SBOM with Syft
+            run: |
+              syft packages dir:. -o cyclonedx-json > sbom-syft.json
+              syft packages docker:${{ env.IMAGE_NAME }}:${{ github.sha }} -o cyclonedx-json > sbom-image.json
+          
+          - name: Scan with Trivy
+            run: |
+              trivy image --format cyclonedx --output sbom-trivy.json ${{ env.IMAGE_NAME }}:${{ github.sha }}
+          
+          - name: Merge SBOMs
+            run: |
+              python3 scripts/merge-sboms.py \
+                --input sbom-syft.json sbom-image.json sbom-trivy.json \
+                --output sbom-complete.json
+          
+          - name: Install Cosign
+            uses: sigstore/cosign-installer@v3
+          
+          - name: Sign SBOM with Cosign
+            env:
+              COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+            run: |
+              cosign sign-blob --key cosign.key \
+                --output-signature sbom-complete.json.sig \
+                --output-certificate sbom-complete.json.crt \
+                sbom-complete.json
+          
+          - name: Upload SBOM to Registry
+            run: |
+              cosign attach sbom ${{ env.IMAGE_NAME }}:${{ github.sha }} \
+                --sbom sbom-complete.json
+          
+          - name: Verify SBOM Signature
+            run: |
+              cosign verify-blob --key cosign.pub \
+                --signature sbom-complete.json.sig \
+                sbom-complete.json
+          
+          - name: Upload Artifacts
+            uses: actions/upload-artifact@v4
+            with:
+              name: sbom-artifacts
+              path: |
+                sbom-complete.json
+                sbom-complete.json.sig
+                sbom-complete.json.crt
+          
+          - name: Check for Critical Vulnerabilities
+            run: |
+              trivy sbom sbom-complete.json \
+                --severity CRITICAL,HIGH \
+                --exit-code 1
+---
+# SBOM Verification Script
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sbom-verification
+  namespace: security
+data:
+  verify-sbom.py: |
+    #!/usr/bin/env python3
+    """
+    SBOM Verification and Compliance Check
+    Validates SBOM completeness, signatures, and vulnerability status
+    """
+    import json
+    import sys
+    import subprocess
+    from typing import Dict, List, Tuple
+    
+    class SBOMValidator:
+        def __init__(self, sbom_path: str):
+            with open(sbom_path) as f:
+                self.sbom = json.load(f)
+            self.errors = []
+            self.warnings = []
+        
+        def validate_format(self) -> bool:
+            """Validate CycloneDX format compliance"""
+            required_fields = ['bomFormat', 'specVersion', 'version', 'metadata', 'components']
+            
+            for field in required_fields:
+                if field not in self.sbom:
+                    self.errors.append(f"Missing required field: {field}")
+                    return False
+            
+            if self.sbom['bomFormat'] != 'CycloneDX':
+                self.errors.append(f"Invalid format: {self.sbom['bomFormat']}")
+                return False
+            
+            print("✓ SBOM format validation passed")
+            return True
+        
+        def validate_components(self) -> bool:
+            """Validate component completeness"""
+            components = self.sbom.get('components', [])
+            
+            if len(components) == 0:
+                self.errors.append("No components found in SBOM")
+                return False
+            
+            for idx, comp in enumerate(components):
+                # Check required fields
+                if 'name' not in comp:
+                    self.errors.append(f"Component {idx}: missing name")
+                if 'version' not in comp:
+                    self.warnings.append(f"Component {comp.get('name', idx)}: missing version")
+                if 'purl' not in comp:
+                    self.warnings.append(f"Component {comp.get('name', idx)}: missing PURL")
+            
+            print(f"✓ Found {len(components)} components")
+            return True
+        
+        def check_vulnerabilities(self) -> Tuple[int, int, int]:
+            """Check for known vulnerabilities"""
+            vulnerabilities = self.sbom.get('vulnerabilities', [])
+            
+            critical = sum(1 for v in vulnerabilities if v.get('ratings', [{}])[0].get('severity') == 'critical')
+            high = sum(1 for v in vulnerabilities if v.get('ratings', [{}])[0].get('severity') == 'high')
+            medium = sum(1 for v in vulnerabilities if v.get('ratings', [{}])[0].get('severity') == 'medium')
+            
+            if critical > 0:
+                self.errors.append(f"Found {critical} CRITICAL vulnerabilities - BLOCKING")
+            if high > 0:
+                self.warnings.append(f"Found {high} HIGH vulnerabilities - Review required")
+            
+            print(f"✓ Vulnerability scan: {critical} critical, {high} high, {medium} medium")
+            return critical, high, medium
+        
+        def validate_licenses(self) -> bool:
+            """Validate license compliance"""
+            prohibited_licenses = ['GPL-3.0', 'AGPL-3.0', 'SSPL-1.0']
+            components = self.sbom.get('components', [])
+            
+            violations = []
+            for comp in components:
+                licenses = comp.get('licenses', [])
+                for lic in licenses:
+                    license_id = lic.get('license', {}).get('id', '')
+                    if license_id in prohibited_licenses:
+                        violations.append(f"{comp['name']}: {license_id}")
+            
+            if violations:
+                self.errors.append(f"License violations: {', '.join(violations)}")
+                return False
+            
+            print("✓ License compliance validated")
+            return True
+        
+        def verify_signature(self, signature_path: str, public_key: str) -> bool:
+            """Verify SBOM cryptographic signature"""
+            try:
+                result = subprocess.run([
+                    'cosign', 'verify-blob',
+                    '--key', public_key,
+                    '--signature', signature_path,
+                    self.sbom_path
+                ], capture_output=True, check=True)
+                print("✓ SBOM signature verified")
+                return True
+            except subprocess.CalledProcessError as e:
+                self.errors.append(f"Signature verification failed: {e.stderr.decode()}")
+                return False
+        
+        def generate_report(self) -> Dict:
+            """Generate validation report"""
+            return {
+                'valid': len(self.errors) == 0,
+                'errors': self.errors,
+                'warnings': self.warnings,
+                'components_count': len(self.sbom.get('components', [])),
+                'vulnerabilities': len(self.sbom.get('vulnerabilities', []))
+            }
+    
+    if __name__ == "__main__":
+        if len(sys.argv) < 2:
+            print("Usage: verify-sbom.py <sbom.json> [signature.sig] [public.key]")
+            sys.exit(1)
+        
+        validator = SBOMValidator(sys.argv[1])
+        
+        # Run validations
+        validator.validate_format()
+        validator.validate_components()
+        critical, high, medium = validator.check_vulnerabilities()
+        validator.validate_licenses()
+        
+        # Verify signature if provided
+        if len(sys.argv) >= 4:
+            validator.verify_signature(sys.argv[2], sys.argv[3])
+        
+        # Generate report
+        report = validator.generate_report()
+        
+        print("\n" + "="*60)
+        print("SBOM Validation Report")
+        print("="*60)
+        print(json.dumps(report, indent=2))
+        
+        # Exit with error if critical issues found
+        if critical > 0 or not report['valid']:
+            print("\n❌ SBOM validation FAILED - blocking deployment")
+            sys.exit(1)
+        elif high > 0:
+            print("\n⚠️  SBOM validation passed with warnings - manual review required")
+            sys.exit(0)
+        else:
+            print("\n✅ SBOM validation PASSED")
+            sys.exit(0)
+  
+  merge-sboms.py: |
+    #!/usr/bin/env python3
+    """Merge multiple SBOM files into a single comprehensive SBOM"""
+    import json
+    import argparse
+    from datetime import datetime
+    
+    def merge_sboms(sbom_files: list) -> dict:
+        """Merge multiple CycloneDX SBOMs"""
+        merged = {
+            "bomFormat": "CycloneDX",
+            "specVersion": "1.5",
+            "version": 1,
+            "metadata": {
+                "timestamp": datetime.utcnow().isoformat() + "Z",
+                "tools": [],
+                "component": {}
+            },
+            "components": [],
+            "dependencies": []
+        }
+        
+        seen_components = set()
+        
+        for sbom_file in sbom_files:
+            with open(sbom_file) as f:
+                sbom = json.load(f)
+            
+            # Merge tools
+            tools = sbom.get('metadata', {}).get('tools', [])
+            merged['metadata']['tools'].extend(tools)
+            
+            # Merge components (deduplicate by purl)
+            for comp in sbom.get('components', []):
+                purl = comp.get('purl', comp.get('name', ''))
+                if purl not in seen_components:
+                    merged['components'].append(comp)
+                    seen_components.add(purl)
+            
+            # Merge dependencies
+            merged['dependencies'].extend(sbom.get('dependencies', []))
+        
+        # Deduplicate tools
+        merged['metadata']['tools'] = list({
+            json.dumps(t, sort_keys=True): t 
+            for t in merged['metadata']['tools']
+        }.values())
+        
+        return merged
+    
+    if __name__ == "__main__":
+        parser = argparse.ArgumentParser()
+        parser.add_argument('--input', nargs='+', required=True)
+        parser.add_argument('--output', required=True)
+        args = parser.parse_args()
+        
+        merged_sbom = merge_sboms(args.input)
+        
+        with open(args.output, 'w') as f:
+            json.dump(merged_sbom, f, indent=2)
+        
+        print(f"Merged {len(args.input)} SBOMs into {args.output}")
+        print(f"Total components: {len(merged_sbom['components'])}")

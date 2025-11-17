@@ -288,11 +288,28 @@ export REGISTRY_URL="registry.example.com"
 
 ## 📚 Documentation Supplémentaire
 
+### Architecture & Sécurité
+- [Security Controls](./docs/SECURITY-CONTROLS.md) - **Contrôles transverses complets**
 - [Security Architecture](./docs/SECURITY.md)
 - [Deployment Guide](./docs/DEPLOYMENT.md)
 - [Operations Runbook](./docs/OPERATIONS.md)
-- [Incident Response](./incident-response/README.md)
-- [Model Validation](./pipelines/model-validation/README.md)
+- [WARP.md](./WARP.md) - Guide opérationnel Warp AI
+- [INDEX.md](./INDEX.md) - Index complet du projet
+
+### Supply Chain Security
+- [SBOM Configuration](./sbom/sbom-config.yaml) - CycloneDX 1.5
+- [Gatekeeper Policies](./governance/gatekeeper/policies.yaml) - OPA admission control
+- [SLSA Documentation](./governance/slsa/README.md) - SLSA Level 2 ✅
+
+### Observabilité
+- [Observability Stack](./observability/correlation/observability-stack.yaml) - SIEM + Jaeger + Prometheus
+- [Drift Detection](./monitoring/drift-detection/drift-monitor.yaml)
+- [PagerDuty Integration](./observability/correlation/observability-stack.yaml#L406)
+
+### Incident Response
+- [Incident Response Playbooks](./incident-response/README.md)
+- [Model Rollback](./incident-response/playbooks/model-rollback.yaml)
+- [Model Validation Pipeline](./pipelines/model-validation/README.md)
 
 ## 🤝 Contributing
 
